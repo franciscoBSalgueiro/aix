@@ -760,7 +760,9 @@ mod tests {
 
     #[test]
     fn low_custom_fen_roundtrip() {
-        let fen = "7k/8/8/8/8/8/8/K7 w - - 0 1";
+        // A4 is empty in the standard setup. The low decoder reads the
+        // source piece without performing a full move legality check.
+        let fen = "7k/8/8/8/K7/8/8/8 w - - 0 1";
         let parsed = ShakmatyFen::from_ascii(fen.as_bytes()).unwrap();
         let setup = parsed.as_setup();
         let castling_mode = CastlingMode::detect(setup);

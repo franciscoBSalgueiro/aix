@@ -1,5 +1,5 @@
-# name: test/sql/matches_subfen.test
-# description: test matches_subfen function
+# name: test/sql/matches_fen.test
+# description: test matches_fen and matches_fen_ply
 # group: [sql]
 
 
@@ -116,3 +116,20 @@ query I
 SELECT TRY(matches_fen_ply('invalid'::BLOB, 'r1bqkbnr/p1pp1ppp/1pn5/4p3/2B1P3/5N2/PPPP1PPP/RNBQ1RK1 b kq -'));
 ----
 NULL
+
+# NULL starts are standard. A variation alone cannot satisfy a mainline target.
+query II
+SELECT matches_fen(game, 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -', NULL),
+       matches_fen_ply(game, 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -', NULL)
+FROM (VALUES (from_hex('0c1c00')), (from_hex('0c14ffff0c1cfffe00')), (NULL::BLOB)) AS g(game);
+----
+true	1
+false	NULL
+NULL	NULL
+
+# A custom start must not be rejected by the standard-start prefilter.
+query II
+SELECT matches_fen(from_hex('040700'), '4k3/8/8/8/8/8/8/5RK1 b - -', '4k3/8/8/8/8/8/8/4K2R w K -'),
+       matches_fen_ply(from_hex('040700'), '4k3/8/8/8/8/8/8/5RK1 b - -', '4k3/8/8/8/8/8/8/4K2R w K -');
+----
+true	1

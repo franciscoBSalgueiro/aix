@@ -1,5 +1,5 @@
-use crate::ffi::{Fen, Subfen};
-use aix_chess_compression::{CompressionLevel, Decode, Decoder, EncodedGame};
+use crate::ffi::{DecodeError, Fen, Subfen};
+use aix_chess_compression::{Decode, Decoder, EncodedGame};
 use shakmaty::{
     fen::{Fen as ShakmatyFen, ParseFenError},
     Board, CastlingMode, Chess, Color, FromSetup, Position,
@@ -7,6 +7,7 @@ use shakmaty::{
 
 const SECOND_RANK: u64 = 0x0000_0000_0000_ff00;
 const SEVENTH_RANK: u64 = 0x00ff_0000_0000_0000;
+const HOME: u64 = SECOND_RANK | SEVENTH_RANK;
 
 pub fn try_parse(subfen: &[u8]) -> Result<Subfen, ParseFenError> {
     let board = Board::from_ascii_board_fen(subfen)?;
@@ -87,111 +88,84 @@ pub fn matches_fen_with_initial_fen(
     game: &[u8],
     initial_fen: Option<&str>,
 ) -> Result<bool, crate::ffi::DecodeError> {
-    let encoded = EncodedGame::from_bytes(game)?;
-    let initial_position = initial_position_for_matching(&encoded, initial_fen)?;
-    if matches_fen_state(&fen, &initial_position) {
-        return Ok(true);
+    match matches_fen_ply_with_initial_fen(fen, game, initial_fen) {
+        Ok(_) => Ok(true),
+        Err(DecodeError::NoErrorNoValue) => Ok(false),
+        Err(err) => Err(err),
     }
-
-    let mut decoder = Decoder::new_with_initial_fen(&encoded, initial_fen)?;
-    let target_pawn_home = get_pawn_home_for_fen(&fen);
-
-    loop {
-        let position = decoder.next_position();
-        if let Some(position) = position {
-            let position = position?;
-            let board = position.board();
-            if !is_end_reachable(target_pawn_home, get_pawn_home(board)) {
-                return Ok(false);
-            }
-        
-            if matches_fen_state(&fen, position) {
-                return Ok(true);
-            }
-
-        } else {
-            break;
-        }
-    }
-
-    Ok(false)
 }
 
 pub fn matches_fen_ply_with_initial_fen(
     fen: Fen,
     game: &[u8],
     initial_fen: Option<&str>,
-) -> Result<u16, crate::ffi::DecodeError> {
-    let encoded = EncodedGame::from_bytes(game)?;
-    let initial_position = initial_position_for_matching(&encoded, initial_fen)?;
-    if matches_fen_state(&fen, &initial_position) {
-        return Ok(0);
-    }
+) -> Result<u16, DecodeError> {
+    find_fen(&fen, game, initial_fen, false).map(|(ply, _)| ply)
+}
 
-    let mut decoder = Decoder::new_with_initial_fen(&encoded, initial_fen)?;
-    let target_pawn_home = get_pawn_home_for_fen(&fen);
-    let mut ply: u16 = 0;
+// Locate the first matching ply and optionally read its continuation in the
+// same pass. Only the low format supports custom starts.
+fn find_fen(
+    fen: &Fen,
+    game: &[u8],
+    initial_fen: Option<&str>,
+    want_next: bool,
+) -> Result<(u16, u32), DecodeError> {
+    let target_home = fen.pawn & ((fen.white & SECOND_RANK) | (fen.black & SEVENTH_RANK));
+    let occupied = fen.white | fen.black;
+    let target_count = occupied.count_ones() as usize;
 
-    loop {
-        let position = decoder.next_position();
-        if let Some(position) = position {
-            ply = ply.saturating_add(1);
-            let position = position?;
-            let board = position.board();
-            if !is_end_reachable(target_pawn_home, get_pawn_home(board)) {
-                return Err(crate::ffi::DecodeError::NoErrorNoValue);
+    // Low games end in a zero format byte. Avoid constructing a decoder
+    // or an EncodedGame for definite misses and ordinary opening moves.
+    if initial_fen.is_none() && game.last() == Some(&0) {
+        if excludes_position(game, target_home, target_count, occupied) {
+            return Err(DecodeError::NoErrorNoValue);
+        }
+        if target_home == HOME && matches_fen_state(fen, &Chess::new()) {
+            if !want_next || game.len() == 1 {
+                return Ok((0, 0));
             }
-
-            if matches_fen_state(&fen, position) {
-                return Ok(ply);
+            // Only a pawn or knight can move first. No castling or promotion
+            // conversion is needed, and both squares already use UCI indexing.
+            if let [from @ (1 | 6 | 8..=15), to @ 0..=63, _, ..] = game {
+                return Ok((0, 1 + u32::from(*from) + (u32::from(*to) << 6)));
             }
-        } else {
-            break;
         }
     }
 
-    Err(crate::ffi::DecodeError::NoErrorNoValue)
-}
-
-fn initial_position_for_matching(
-    encoded: &EncodedGame,
-    initial_fen: Option<&str>,
-) -> Result<Chess, crate::ffi::DecodeError> {
-    if encoded.compression_level() != CompressionLevel::Low {
-        return Ok(Chess::new());
-    }
-
-    let Some(initial_fen) = initial_fen else {
-        return Ok(Chess::new());
+    let encoded = EncodedGame::from_bytes(game)?;
+    let mut decoder = Decoder::new_with_initial_fen(&encoded, initial_fen)?;
+    let mut ply = 0u16;
+    let at_target = match &decoder {
+        Decoder::Naive(d) => matches_fen_state(fen, d.position()),
+        _ => matches_fen_state(fen, &Chess::new()),
     };
-
-    let parsed = ShakmatyFen::from_ascii(initial_fen.as_bytes())
-        .map_err(|_| crate::ffi::DecodeError::InvalidDataDuringDecoding)?;
-    let setup = parsed.as_setup();
-    let castling_mode = CastlingMode::detect(setup);
-    Chess::from_setup(setup.clone(), castling_mode)
-        .map_err(|_| crate::ffi::DecodeError::InvalidDataDuringDecoding)
-}
-
-fn get_pawn_home(board: &Board) -> u16 {
-    let white_pawns = (board.pawns() & board.white()).0;
-    let black_pawns = (board.pawns() & board.black()).0;
-    let second_rank_pawns = ((white_pawns & SECOND_RANK) >> 8) as u8;
-    let seventh_rank_pawns = ((black_pawns & SEVENTH_RANK) >> 48) as u8;
-    (second_rank_pawns as u16) | ((seventh_rank_pawns as u16) << 8)
-}
-
-fn get_pawn_home_for_fen(fen: &Fen) -> u16 {
-    let white_pawns = fen.pawn & fen.white;
-    let black_pawns = fen.pawn & fen.black;
-    let second_rank_pawns = ((white_pawns & SECOND_RANK) >> 8) as u8;
-    let seventh_rank_pawns = ((black_pawns & SEVENTH_RANK) >> 48) as u8;
-    (second_rank_pawns as u16) | ((seventh_rank_pawns as u16) << 8)
-}
-
-/// Returns true if the end pawn structure is reachable.
-fn is_end_reachable(end: u16, pos: u16) -> bool {
-    end & !pos == 0
+    if !at_target {
+        loop {
+            let position = decoder
+                .next_position()
+                .ok_or(DecodeError::NoErrorNoValue)??;
+            ply = ply.saturating_add(1);
+            let board = position.board();
+            let home = board.pawns().0
+                & ((board.white().0 & SECOND_RANK) | (board.black().0 & SEVENTH_RANK));
+            if target_home & !home != 0
+                || board.occupied().count() < target_count
+                || fen.castling_rights & !position.castles().castling_rights().0 != 0
+            {
+                return Err(DecodeError::NoErrorNoValue);
+            }
+            if matches_fen_state(fen, position) {
+                break;
+            }
+        }
+    }
+    let next = if want_next {
+        continuation(&mut decoder)?
+    } else {
+        0
+    };
+    Ok((ply, next))
 }
 
 pub fn matches_board(subfen: &Subfen, board: &Board) -> bool {
@@ -232,125 +206,181 @@ pub fn next_move_at_fen(
     game: &[u8],
     initial_fen: Option<&str>,
 ) -> Result<u32, crate::ffi::DecodeError> {
-    let encoded = EncodedGame::from_bytes(game)?;
-    let target_home = get_pawn_home_for_fen(fen);
-    let target_count = (fen.white | fen.black).count_ones() as usize;
-    // Reject impossible home-pawn and capture histories before reconstructing boards.
-    // Custom starts and other encodings retain the general decoder path.
-    if initial_fen.is_none()
-        && encoded.compression_level() == CompressionLevel::Low
-        && home_pawns_exclude(game, target_home, target_count)
-    {
-        return Err(crate::ffi::DecodeError::NoErrorNoValue);
-    }
+    find_fen(fen, game, initial_fen, true).map(|(_, next)| next)
+}
 
-    let initial = initial_position_for_matching(&encoded, initial_fen)?;
-    let mut decoder = Decoder::new_with_initial_fen(&encoded, initial_fen)?;
-    if !matches_fen_state(fen, &initial) {
-        loop {
-            let Some(position) = decoder.next_position() else {
-                return Err(crate::ffi::DecodeError::NoErrorNoValue);
-            };
-            let position = position?;
-            if position.board().occupied().count() < target_count
-                || !is_end_reachable(target_home, get_pawn_home(position.board())) {
-                return Err(crate::ffi::DecodeError::NoErrorNoValue);
-            }
-            if matches_fen_state(fen, position) {
-                break;
-            }
-        }
-    }
-
-    let Some(m) = decoder.next_move() else { return Ok(0); };
+fn continuation(decoder: &mut Decoder<'_>) -> Result<u32, DecodeError> {
+    let Some(m) = decoder.next_move() else {
+        return Ok(0);
+    };
     let m = m?;
     let to = if let shakmaty::Move::Castle { king, rook } = m {
         let side = shakmaty::CastlingSide::from_king_side(king < rook);
         shakmaty::Square::from_coords(side.king_to_file(), king.rank())
-    } else { m.to() };
-    let from = m.from().ok_or(crate::ffi::DecodeError::InvalidDataDuringDecoding)?;
+    } else {
+        m.to()
+    };
+    let from = m
+        .from()
+        .ok_or(crate::ffi::DecodeError::InvalidDataDuringDecoding)?;
     let promotion = m.promotion().map(|p| p.char() as u32).unwrap_or(0);
     Ok(1 + (from as u32 | ((to as u32) << 6) | (promotion << 12)))
 }
 
-/// Low encoding stores source/destination in two-byte records. Home pawns
-/// cannot return, so departures/captures can rule out a target without boards.
-/// Captures reduce total piece count; promotions preserve it. Stop at the first
-/// compatible mask and piece count; never follow variation records.
-fn home_pawns_exclude(game: &[u8], target: u16, target_count: usize) -> bool {
-    let mut home = u16::MAX;
+/// Necessary conditions for a standard-start low-encoded game. Every missing
+/// home pawn must have moved or been captured, and every occupied square on
+/// ranks 3 through 6 must have been visited. Castling only affects the back
+/// ranks and en passant never removes a pawn from its home square.
+fn excludes_position(game: &[u8], target_home: u64, target_count: usize, occupied: u64) -> bool {
+    const MIDDLE: u64 = 0x0000_ffff_ffff_0000;
+    let mut required = (HOME & !target_home) | (occupied & MIDDLE);
     let mut count = 32usize;
-    if (target == home && target_count == count) || game.len() % 2 != 1 { return false; }
+    if (required == 0 && target_count == count) || game.len() % 2 != 1 {
+        return false;
+    }
+    // With no home pawns the square check rarely stops early. Count capture
+    // flags four records at a time for a cheap upper bound. Variation markers
+    // and moves can only inflate this bound.
+    if target_home == 0 {
+        let mut chunks = game[..game.len() - 1].chunks_exact(8);
+        let captures: usize = chunks
+            .by_ref()
+            .map(|chunk| {
+                (u64::from_le_bytes(chunk.try_into().unwrap()) & 0x0080_0080_0080_0080).count_ones()
+                    as usize
+            })
+            .sum();
+        // Preserve the decoder fallback for malformed variation markers.
+        if captures + chunks.remainder().len() / 2 + target_count < 32 && !game.contains(&255) {
+            return true;
+        }
+    }
     let mut depth = 0u32;
     for pair in game[..game.len() - 1].chunks_exact(2) {
         match pair {
-            [255, 255] => { depth += 1; continue; }
+            [255, 255] => {
+                depth += 1;
+                continue;
+            }
             [255, 254] => {
-                if depth == 0 { return false; }
+                if depth == 0 {
+                    return false;
+                }
                 depth -= 1;
                 continue;
             }
             [255, _] => return false,
             _ => {}
         }
-        if depth != 0 { continue; }
-        let from = pair[0] & 63;
-        let captured = if pair[0] & 128 != 0 { Some(pair[1] & 63) } else { None };
-        if captured.is_some() {
-            if count == 0 { return false; }
+        if depth != 0 {
+            continue;
+        }
+        let touched = (1u64 << (pair[0] & 63)) | (1u64 << (pair[1] & 63));
+        if touched & target_home != 0 {
+            return true;
+        }
+        if pair[0] & 128 != 0 {
+            if count <= target_count {
+                return true;
+            }
             count -= 1;
         }
-        if count < target_count { return true; }
-        for sq in [Some(from), captured].into_iter().flatten() {
-            if (8..16).contains(&sq) { home &= !(1 << (sq - 8)); }
-            if (48..56).contains(&sq) { home &= !(1 << (sq - 40)); }
+        required &= !touched;
+        if required == 0 && count == target_count {
+            return false;
         }
-        if !is_end_reachable(target, home) { return true; }
-        if home == target && count == target_count { return false; }
     }
-    // No mainline position had both the required home pawns and piece count.
+    // Let the decoder report unterminated variations.
     depth == 0
 }
 
 #[cfg(test)]
 mod next_move_tests {
     use super::*;
-    use aix_chess_compression::{Encode, Encoder};
+    use aix_chess_compression::{CompressionLevel, Encode, Encoder};
+
+    #[test]
+    fn capture_bound_includes_tail_records() {
+        // Remove every home pawn and put the final capture in a partial block.
+        let mut moves = Vec::new();
+        for from in (8..16).chain(48..56) {
+            moves.extend_from_slice(&[from | 128, 24]);
+        }
+        moves.extend_from_slice(&[24 | 128, 32, 0]);
+        assert!(!excludes_position(&moves, 0, 15, 0));
+        assert!(excludes_position(&moves, 0, 14, 0));
+    }
 
     #[test]
     fn capture_prefilter_requires_compatible_count_on_mainline() {
-        let home = u16::MAX;
-        assert!(home_pawns_exclude(&[0], home, 31));
-        assert!(!home_pawns_exclude(&[24 | 128, 32, 0], home, 31));
-        assert!(home_pawns_exclude(&[24 | 128, 32, 0], home, 30));
+        let home = HOME;
+        assert!(excludes_position(&[0], home, 31, 0));
+        assert!(!excludes_position(&[24 | 128, 32, 0], home, 31, 0));
+        assert!(excludes_position(&[24 | 128, 32, 0], home, 30, 0));
         // Captures inside nested variations must not reduce mainline material.
-        assert!(home_pawns_exclude(&[255, 255, 255, 255, 152, 32, 255, 254, 255, 254, 0], home, 31));
+        assert!(excludes_position(
+            &[255, 255, 255, 255, 152, 32, 255, 254, 255, 254, 0],
+            home,
+            31,
+            0
+        ));
         // Promotion alone preserves total material; capture-promotion loses one.
-        let missing_a7 = home & !(1 << 8);
-        assert!(home_pawns_exclude(&[48 | 64, 56, 0], missing_a7, 31));
-        assert!(!home_pawns_exclude(&[48 | 64 | 128, 57, 0], missing_a7, 31));
+        let missing_a7 = home & !(1 << 48);
+        assert!(excludes_position(&[48 | 64, 56, 0], missing_a7, 31, 0));
+        assert!(!excludes_position(
+            &[48 | 64 | 128, 57, 0],
+            missing_a7,
+            31,
+            0
+        ));
+    }
+
+    #[test]
+    fn prefilter_requires_middle_squares_on_the_mainline() {
+        let home = HOME & !(1 << 12);
+        let e4 = 1 << 28;
+        // e3 and e4 have the same home pawns and piece count.
+        assert!(excludes_position(&[12, 20, 0], home, 32, e4));
+        assert!(excludes_position(
+            &[12, 20, 255, 255, 12, 28, 255, 254, 0],
+            home,
+            32,
+            e4
+        ));
+        assert!(!excludes_position(
+            &[12, 20, 62, 45, 20, 28, 0],
+            home,
+            32,
+            e4
+        ));
     }
 
     #[test]
     fn zero_home_prefilter_tracks_mainline_and_falls_back_on_bad_markers() {
-        assert!(home_pawns_exclude(&[0], 0, 32));
-        assert!(home_pawns_exclude(&[12, 28, 0], 0, 32));
+        assert!(excludes_position(&[0], 0, 32, 0));
+        assert!(excludes_position(&[12, 28, 0], 0, 32, 0));
         let mut departed = Vec::new();
         for sq in (8..16).chain(48..56) {
             departed.extend_from_slice(&[sq, 24]);
         }
         departed.push(0);
-        assert!(!home_pawns_exclude(&departed, 0, 32));
+        assert!(!excludes_position(&departed, 0, 32, 0));
         // Captures on a home square also remove that pawn from the mask.
         departed[30] = 24 | 128;
         departed[31] = 55;
-        assert!(!home_pawns_exclude(&departed, 0, 31));
+        assert!(!excludes_position(&departed, 0, 31, 0));
         let mut variation = vec![255, 255, 255, 255];
         variation.extend_from_slice(&departed[..departed.len() - 1]);
         variation.extend_from_slice(&[255, 254, 255, 254, 0]);
-        assert!(home_pawns_exclude(&variation, 0, 31));
-        for malformed in [vec![255, 255, 0], vec![255, 254, 0], vec![255, 1, 0], vec![12, 0]] {
-            assert!(!home_pawns_exclude(&malformed, 0, 32));
+        assert!(excludes_position(&variation, 0, 31, 0));
+        for malformed in [
+            vec![255, 255, 0],
+            vec![255, 254, 0],
+            vec![255, 1, 0],
+            vec![12, 0],
+        ] {
+            assert!(!excludes_position(&malformed, 0, 32, 0));
+            assert!(!excludes_position(&malformed, 0, 2, 0));
         }
     }
 
@@ -365,48 +395,114 @@ mod next_move_tests {
     }
 
     #[test]
+    fn first_match_survives_transpositions_and_repetitions() {
+        // Nf3 Nf6 Ng1 Ng8 e4. The start occurs twice and e4 is reached
+        // four plies later than its move counters suggest.
+        let game = [6, 21, 62, 45, 21, 6, 45, 62, 12, 28, 0];
+        let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -";
+        let e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+        check(start, &game, None, Some(1 + 6 + (21 << 6)));
+        check(e4, &game, None, Some(0));
+        assert_eq!(
+            matches_fen_ply(try_parse_fen(e4.as_bytes()).unwrap(), &game).ok(),
+            Some(5)
+        );
+        check(start, &[0], None, Some(0));
+    }
+
+    #[test]
+    fn legal_en_passant_is_part_of_the_position() {
+        // e4 a6 e5 d5. The en passant square is available to White.
+        let game = [12, 28, 48, 40, 28, 36, 51, 35, 36 | 128, 43, 0];
+        let ep = "rnbqkbnr/1pp1pppp/p7/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6";
+        check(ep, &game, None, Some(1 + 36 + (43 << 6)));
+        check(&ep.replace("d6", "-"), &game, None, None);
+        let after = "rnbqkbnr/1pp1pppp/p2P4/8/8/8/PPPP1PPP/RNBQKBNR b KQkq -";
+        check(after, &game, None, Some(0));
+    }
+
+    #[test]
     fn special_moves_and_terminal_positions() {
         let initial = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
         let e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
         check(initial, &[12, 28, 0], None, Some(1 + 12 + (28 << 6)));
         check(e4, &[12, 28, 0], None, Some(0));
         check(e4, &[11, 27, 0], None, None);
-        check(e4, &[12, 28, 255, 255, 11, 27, 255, 254, 52, 36, 0], None, Some(1 + 52 + (36 << 6)));
+        check(
+            e4,
+            &[12, 28, 255, 255, 11, 27, 255, 254, 52, 36, 0],
+            None,
+            Some(1 + 52 + (36 << 6)),
+        );
         let castle = "4k3/8/8/8/8/8/8/4K2R w K - 0 1";
         check(castle, &[4, 7, 0], Some(castle), Some(1 + 4 + (6 << 6)));
         let promotion = "7k/P7/8/8/8/8/8/7K w - - 0 1";
-        check(promotion, &[48 | 64, 56, 0], Some(promotion), Some(1 + 48 + (56 << 6) + (('q' as u32) << 12)));
+        check(
+            promotion,
+            &[48 | 64, 56, 0],
+            Some(promotion),
+            Some(1 + 48 + (56 << 6) + (('q' as u32) << 12)),
+        );
         let ep = "7k/8/8/3pP3/8/8/8/7K w - d6 0 1";
         check(ep, &[36 | 128, 43, 0], Some(ep), Some(1 + 36 + (43 << 6)));
     }
 
     #[test]
-    fn agrees_with_existing_search_across_encodings() {
+    fn agrees_with_uncompressed_positions_across_encodings() {
         // Deterministic legal games exercise captures, castling rights and
-        // arbitrary targets in all three formats, including absent positions.
+        // arbitrary targets in all three formats.
         for seed in 0..12usize {
             let mut pos = Chess::new();
             let mut positions = vec![pos.clone()];
             let mut moves = Vec::new();
             for ply in 0..100usize {
                 let legal = pos.legal_moves();
-                if legal.is_empty() { break; }
+                if legal.is_empty() {
+                    break;
+                }
                 let m = legal[(seed * 31 + ply * 17) % legal.len()];
                 pos.play_unchecked(m);
                 moves.push(m);
                 positions.push(pos.clone());
             }
-            for level in [CompressionLevel::Low, CompressionLevel::Medium, CompressionLevel::High] {
+            for level in [
+                CompressionLevel::Low,
+                CompressionLevel::Medium,
+                CompressionLevel::High,
+            ] {
                 let mut encoder = Encoder::new(level);
-                for m in &moves { encoder.encode_move(*m).ok().unwrap(); }
+                for m in &moves {
+                    encoder.encode_move(*m).ok().unwrap();
+                }
                 let bytes = encoder.finish().into_bytes();
                 for pos in positions.iter().step_by(7) {
-                    let text = ShakmatyFen::from_position(pos, shakmaty::EnPassantMode::Legal).to_string();
+                    let text =
+                        ShakmatyFen::from_position(pos, shakmaty::EnPassantMode::Legal).to_string();
                     let target = try_parse_fen(text.as_bytes()).unwrap();
-                    let ply = matches_fen_ply(try_parse_fen(text.as_bytes()).unwrap(), &bytes).ok().unwrap();
+                    // Use the uncompressed game as an independent oracle, including repetitions.
+                    let ply = positions
+                        .iter()
+                        .position(|p| matches_fen_state(&target, p))
+                        .unwrap();
+                    assert_eq!(
+                        matches_fen_ply(try_parse_fen(text.as_bytes()).unwrap(), &bytes).ok(),
+                        Some(ply as u16)
+                    );
+                    assert_eq!(
+                        matches_fen(try_parse_fen(text.as_bytes()).unwrap(), &bytes).ok(),
+                        Some(true)
+                    );
                     let expected = crate::game::from_bytes(&bytes).ok().unwrap();
-                    let expected = expected.move_details_iterator().0.nth(ply as usize).map(|m| m.ok().unwrap());
-                    let expected = expected.map(|m| 1 + m.from as u32 + ((m.to as u32) << 6) + ((m.promotion as u32) << 12)).unwrap_or(0);
+                    let expected = expected
+                        .move_details_iterator()
+                        .0
+                        .nth(ply)
+                        .map(|m| m.ok().unwrap());
+                    let expected = expected
+                        .map(|m| {
+                            1 + m.from as u32 + ((m.to as u32) << 6) + ((m.promotion as u32) << 12)
+                        })
+                        .unwrap_or(0);
                     assert_eq!(next_move_at_fen(&target, &bytes, None).ok(), Some(expected));
                 }
             }
