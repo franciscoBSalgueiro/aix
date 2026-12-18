@@ -33,8 +33,8 @@ template <typename T>
 constexpr int popcount_fallback(T x) noexcept {
 	int count = 0;
 	while (x != 0) {
-		count += x & 1;
-		x >>= 1;
+		x &= x - 1;
+		++count;
 	}
 	return count;
 }
@@ -64,7 +64,7 @@ constexpr int popcount(T x) noexcept {
 		} else if constexpr (sizeof(T) <= sizeof(unsigned long long)) {
 			return __builtin_popcountll(x);
 		}
-#elif defined(_MSC_VER)
+#elif defined(_MSC_VER) && !defined(_M_X64) && !defined(_M_IX86)
 		if constexpr (sizeof(T) <= sizeof(unsigned int)) {
 			return __popcnt(x);
 		} else if constexpr (sizeof(T) <= sizeof(unsigned long long)) {
